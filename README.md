@@ -1,126 +1,35 @@
-# Dental Patient Tracker
+# Dental Tracker v3.9 · Midnight
 
-A personal, browser-based tool to track restorative treatment needs and recall appointments for dental patients.
+[Open Dental Tracker](https://nicobeep.github.io/dental-tracker/)
 
-- **Dashboard:** counts of overdue and upcoming recalls, plus a "Recalls needing attention" list you can act on directly.
-- **Patients:** search by internal patient ID, add or delete patients, and keep free-text notes.
-- **Restorative needs:** tooth, treatment, priority, status and notes for each item.
-- **Recalls:** recall type, interval, last visit and automatically calculated next due date. Urgency is worked out from the due date, so it never goes stale.
-- **Backups:** export everything to a JSON file and import it on any device.
+**Upgrading on GitHub Pages** — Open the [previous tracker](https://nicobeep.github.io/dental-tracker/legacy/) in your original browser profile and export each account. Protect these plaintext backups. In the new tracker, create a separate account for each backup and use Restore with the backup password blank. Verify your records before using the new account. Local and hosted versions have separate browser storage.
 
-It is a static web app: plain HTML, CSS and JavaScript with no build step, no framework and no dependencies. Light and dark themes follow your system setting, and the layout works on phones.
+For an existing v3 account, make an encrypted backup first. Stop the old launcher, extract this version into a fresh folder and start it in the same browser profile at http://127.0.0.1:8473/. Choose Unlock. Verify your records before retiring the old copy.
+## Start and migrate
 
-> **Privacy:** data is stored only in your browser (localStorage). Nothing is sent to a server. Use internal patient IDs, not names, and keep notes free of identifying details unless your organisation's privacy rules allow them.
+1. In v2, export a JSON backup for each account. Protect those files as plaintext. Keep v2 and the original backups until you verify the migration.
+2. Extract this ZIP into a separate folder. With Python 3 installed, run `python3 start.py` on macOS or Linux, or `py start.py` on Windows. Keep the terminal open. The launcher serves the tracker on this computer at http://127.0.0.1:8473/ and opens the browser. Use a current Chrome or Edge browser and a regular profile. If the port is occupied, resolve the conflict before starting.
+3. Enter a username using letters, numbers, periods, underscores or hyphens. Choose a unique passphrase of at least 12 characters and click **Create account**. Use **Unlock** on subsequent visits. There is no password reset.
+4. Choose **Restore**, select the v2 JSON and leave the backup password blank. Check the patient count before confirming. Restore replaces all data for the current account. Import one v2 account per new account. Verify IDs, treatments, notes and recalls against v2. Undated legacy treatments show “Date unavailable.” The original v2 data stays in its existing storage.
+5. Choose **Backup** and set an independent password. Store the encrypted file and password separately. Test recovery in a separate account. Repeat regularly and before every restore. Use **Lock** before leaving and Ctrl+C to stop the launcher.
 
----
+## Daily use
+- Double-click a treatment, visit or recall to edit it. On touchscreens, tap once. With a keyboard, focus the row and press Enter.
 
-## Quick start
+- Today lists appointments, high priority work and recalls through the next 14 days. Recalls marked Scheduled or Completed leave the open queue. Calendar bookings and recall status are independent. Update both when scheduling a recall.
+- Calendar uses one shared schedule and local wall time. Select a day and book a visit. Cancelled visits remain in patient history. Edit or cancel existing entries from the timeline.
+- Press / to search and Alt+N to add a patient. The four main pages stay in the sidebar or along the bottom on phones. Use the menu button for backup, restore, theme and lock on phones. Select a patient ID to view their profile. Use the arrow above the ID to go back to your previous list. Choose Notes to jump to the notes editor. Theme switches between light and dark.
+- Open a patient to record alerts, add treatments, schedule follow-ups or manage recalls. Alerts are manual notes. No automated clinical checking is performed.
+- Patient notes save an encrypted draft as you type. Wait for confirmation. Save notes commits it for the summary. Other forms require Save and are lost when locked.
+- Undo reverses the last saved change, including restore, until another edit, draft or lock. Archived records remain in the recycle bin and backups. Restore them there. There is no permanent purge function.
+- Print summary includes alerts and saved notes. Treatment plan lists unfinished treatments. Select Save as PDF in your browser. Protect printed and downloaded reports.
 
-### App is live on: https://nicobeep.github.io/dental-tracker/
-### Option A: Run it on your computer
+## Storage and limits
 
-Requires Python 3.8 or newer. Nothing else to install.
+One local browser profile, one tab per account. No sync or server backup. Keep the same address and profile. Clearing browser data, private browsing, storage eviction or losing your password can cause loss. A different device requires an encrypted backup. V3 stores patient records in IndexedDB using AES-GCM and a PBKDF2-SHA256 key with 600,000 iterations. Usernames and record counts are visible locally. Data is decrypted in memory while unlocked. Automatic lock follows 10 minutes of inactivity. Keep the computer and browser profile secured.
 
-```bash
-python dental_tracker.py
-```
+This is a personal tracker. It has no multi-user audit trail or verified regulatory compliance. Use synthetic or de-identified records until your practice has reviewed security, privacy, retention and recovery requirements. The optional legacy SQLite converter produces plaintext JSON.
 
-This starts a local server at `http://127.0.0.1:8765/` and opens it in your browser. Press `Ctrl+C` to stop. Other options:
+## Verification
 
-```bash
-python dental_tracker.py --port 9000     # use a different port
-python dental_tracker.py --no-browser    # don't open a browser window
-```
-
-Keep the default port. Browsers store data separately for each address, so a different port starts with an empty database.
-
-### Option B: Open it with any static server
-
-```bash
-cd dental-tracker
-python3 -m http.server 8000
-```
-
-Then open `http://localhost:8000`.
-
-GitHub Pages is public, but the site contains only the app code. Patient data never leaves the browser that enters it.
-
----
-
-## Using the app
-
-1. **Create an account** on the *Create account* tab, then log in. Usernames are not case-sensitive.
-2. **Add a patient** with *New patient* in the sidebar.
-3. **Add treatments and recalls** from the patient's tabs. Click a row to select it, then edit or delete it.
-4. **Check the dashboard** for recalls that are overdue or due within 14 days. Open the patient, or mark a recall *Contacted* or *Scheduled*.
-5. **Back up regularly** with *Export backup* in the sidebar.
-
-### Recall statuses
-
-| Stored status | Meaning |
-|---|---|
-| Pending | No contact yet (default) |
-| Contacted | Patient has been reached |
-| Scheduled | Appointment booked; leaves the attention list |
-| Completed | Recall finished; leaves the attention list |
-
-Urgency is shown separately and calculated from the due date:
-
-| Urgency | When |
-|---|---|
-| 🔴 Overdue | Due date has passed |
-| 🟠 Due soon | Due within 30 days |
-| 🟢 Upcoming | Due in more than 30 days |
-
----
-
-## Data, backups and moving devices
-
-- **Where data lives:** each browser keeps its own copy in localStorage. Data does not sync between computers or browsers.
-- **Clearing site data erases the app's data.** Export a backup first.
-- **Export backup** downloads a JSON file containing every patient, treatment and recall.
-- **Import backup** replaces all current data with the contents of a backup file after you confirm. It checks the file and drops entries that don't fit the format.
-- **Accounts** are local to each browser. Passwords are hashed with PBKDF2-SHA256 (200,000 iterations). This keeps accounts apart on a shared browser, but it does not encrypt the stored data, so anyone with access to your browser profile can read it.
-
-### Moving from the older Streamlit version
-
-If you have per-user databases from the earlier Streamlit version:
-
-```bash
-python tools/export_from_sqlite.py databases/yourname.db
-```
-
-This writes `yourname.backup.json`. Log in to the new app and use **Import backup**. Old recall statuses (Upcoming, Due Soon, Overdue) become *Pending*, because urgency is now calculated from the due date.
-
----
-
-## Project layout
-
-```
-dental-tracker/
-├── index.html          page shell
-├── styles.css          all styling (light and dark themes)
-├── app.js              the application
-├── dental_tracker.py   optional local launcher (embeds the three web files)
-├── tools/
-│   └── export_from_sqlite.py   converts old Streamlit databases to backups
-└── README.md
-```
-
-`app.js` is organised in layers, from top to bottom: constants and helpers, storage, data operations, a cached view model, rendering, and startup. All data changes go through one `commit()` function, which saves a copy and applies it only if the save succeeds.
-
-### Rebuilding `dental_tracker.py`
-
-If you change `index.html`, `styles.css` or `app.js`, rebuild the launcher so it embeds the new files. The build script is kept outside this folder, so re-create it from the launcher template or copy the three files into the launcher by hand.
-
----
-
-## Limitations
-
-- Single user per browser. No sharing between staff or devices.
-- No server-side access control, audit log or encryption at rest.
-- Intended for a single clinic's working data, not as a certified medical records system. Check your legal and privacy obligations before storing real patient information.
-
-## License
-
-MIT LICENSE.
+Run `node test.cjs` for the model checks. For browser checks run `python3 browser_test.py` with the launcher running, Python Playwright and Chromium at /usr/bin/chromium. The script uses an isolated synthetic profile. Its performance comparison times 20 edits across 5,000 synthetic patients, comparing v2-style full cloning and localStorage writes with encrypted per-patient writes. It excludes startup and rendering. Results vary by device.

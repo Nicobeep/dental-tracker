@@ -1,1135 +1,1001 @@
 "use strict";
-
-/* ============================================================
-   Dental Patient Tracker: static web app (no server, no build).
-   Data is stored in this browser's localStorage.
-
-   Layers, top to bottom. Each layer only uses the ones above it:
-     1. Constants and pure helpers   (no DOM, no storage)
-     2. Storage and state
-     3. Data operations              (commit() is the only place data changes)
-     4. View model                   (buildView(): one derived snapshot, cached)
-     5. Rendering                    (render* builds DOM from the snapshot)
-     6. Backup and startup
-   ============================================================ */
-
-
-// ============================================================
-// 1. CONSTANTS AND PURE HELPERS
-// ============================================================
-
-const PRIORITIES = ["High", "Medium", "Low"];
-const TREATMENT_STATUSES = ["Planned", "Scheduled", "In Progress", "Completed", "Referred"];
-const RECALL_TYPES = [
-  "Perio Maintenance", "Prophy", "POE",
-  "PERIAS", "Post-op Follow-up", "Other",
-];
-const RECALL_INTERVALS = [0, 3, 4, 6, 12, 18, 24, 36];
-const RECALL_STATUSES = ["Pending", "Contacted", "Scheduled", "Completed"];
-const CLOSED_STATUSES = new Set(["Scheduled", "Completed"]);
-const ATTENTION_WINDOW_DAYS = 14;
-const PBKDF2_ITERATIONS = 200000;
-
-const PRIORITY_TONE = { High: "red", Medium: "amber", Low: "gray" };
-const TREATMENT_TONE = { Planned: "gray", Scheduled: "blue", "In Progress": "amber", Completed: "green", Referred: "gray" };
-const RECALL_TONE = { Pending: "gray", Contacted: "blue", Scheduled: "blue", Completed: "green" };
-
-const USERS_KEY = "dpt.users";
-const SESSION_KEY = "dpt.session";
-const dataKey = (userKey) => `dpt.data.${userKey}`;
-
-// Created once; numeric-aware so "P-2" sorts before "P-10".
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-
-const pad = (n) => String(n).padStart(2, "0");
-
-function emptyDb() {
-  return { nextId: 1, patients: [], treatments: [], recalls: [] };
+const $ = (s) => document.querySelector(s),
+  root = $("#app"),
+  dialog = $("#dialog");
+const esc = (s) =>
+  String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll(">", "&gt;");
+const uid = () => crypto.randomUUID(),
+  enc = new TextEncoder(),
+  random = (n) => crypto.getRandomValues(new Uint8Array(n));
+let records = new Map(),
+  vault,
+  key,
+  account,
+  release,
+  undo,
+  selected,
+  page = "Today",
+  date = todayStr(),
+  term = "",
+  limit = 50,
+  filter = "14 days",
+  timer,
+  flash,
+  pending = Promise.resolve();
+function notice(s) {
+  const t = $("#toast");
+  t.textContent = s;
+  t.hidden = false;
+  clearTimeout(flash);
+  flash = setTimeout(() => (t.hidden = true), 4500);
 }
-
-/** Dates are "YYYY-MM-DD" strings; parsed values are UTC-midnight Date objects. */
-function parseDate(value) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || "");
-  if (!m) return null;
-  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const date = new Date(Date.UTC(y, mo - 1, d));
-  return date.getUTCMonth() === mo - 1 && date.getUTCDate() === d ? date : null;
+function issue(e) {
+  if (e.name !== "Error") console.error(e.name);
+  const s =
+    e.name === "Error"
+      ? e.message
+      : "Operation failed. Check storage, password and file integrity.";
+  if (dialog.open) $("#error").textContent = s;
+  else notice(s);
 }
-
-function formatDate(date) {
-  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
+function check(ok, msg) {
+  if (!ok) throw Error(msg);
 }
-
-function todayStr() {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-/** Add calendar months, clamping to month end (Jan 31 + 1 month = Feb 28/29). */
-function addMonths(value, months) {
-  const date = parseDate(value);
-  if (!date) return "";
-  const y = date.getUTCFullYear();
-  const m = date.getUTCMonth() + months;
-  const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
-  return formatDate(new Date(Date.UTC(y, m, Math.min(date.getUTCDate(), lastDay))));
-}
-
-/** Whole days from `fromDate` (a parsed Date) to a date string; null if invalid. */
-function daysBetween(fromDate, value) {
-  const date = parseDate(value);
-  return date && fromDate ? Math.round((date - fromDate) / 86400000) : null;
-}
-
-function daysUntil(value) {
-  return daysBetween(parseDate(todayStr()), value);
-}
-
-function timingText(days) {
-  if (days == null) return "";
-  if (days < 0) return `Overdue by ${-days} day${days === -1 ? "" : "s"}`;
-  if (days === 0) return "Due today";
-  if (days === 1) return "Due tomorrow";
-  return `Due in ${days} days`;
-}
-
-function urgency(days, status) {
-  if (CLOSED_STATUSES.has(status) || days == null) return { label: "-", tone: "gray" };
-  if (days < 0) return { label: "Overdue", tone: "red" };
-  if (days <= 30) return { label: "Due soon", tone: "amber" };
-  return { label: "Upcoming", tone: "green" };
-}
-
-/** Legacy rows may hold Upcoming / Due Soon / Overdue; those are now calculated. */
-const normStatus = (status) => (RECALL_STATUSES.includes(status) ? status : "Pending");
-
-const cmpText = (a, b) => {
-  const x = a || "";
-  const y = b || "";
-  return x < y ? -1 : x > y ? 1 : 0;
-};
-
-function groupBy(rows, keyOf) {
-  const groups = new Map();
-  for (const row of rows) {
-    const key = keyOf(row);
-    let list = groups.get(key);
-    if (!list) groups.set(key, (list = []));
-    list.push(row);
-  }
-  return groups;
-}
-
-
-// ============================================================
-// 2. STORAGE AND STATE
-// ============================================================
-
-// ---------- DOM helpers ----------
-
-const $ = (selector, root = document) => root.querySelector(selector);
-
-function append(el, children) {
-  for (const child of children.flat(Infinity)) {
-    if (child == null || child === false) continue;
-    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-}
-
-/** Build an element. Text is always inserted as text nodes, never as HTML. */
-function h(tag, props, ...children) {
-  const el = document.createElement(tag);
-  for (const [key, value] of Object.entries(props || {})) {
-    if (value == null || value === false) continue;
-    if (key === "class") el.className = value;
-    else if (key.startsWith("on") && typeof value === "function") el.addEventListener(key.slice(2), value);
-    else if (key in el) el[key] = value;
-    else el.setAttribute(key, value === true ? "" : value);
-  }
-  append(el, children);
-  return el;
-}
-
-function badge(text, tone) {
-  return h("span", { class: `badge ${tone}` }, text);
-}
-
-let toastTimer;
-function toast(message) {
-  const el = $("#toast");
-  el.textContent = message;
-  el.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
-}
-
-// ---------- localStorage ----------
-
-const store = {
-  get(key, fallback) {
-    try {
-      const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : fallback;
-    } catch {
-      return fallback;
-    }
-  },
-  set(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
-  },
-};
-
-// ---------- State ----------
-
-const state = {
-  username: null,
-  userKey: null,
-  authMode: "login",
-  selectedId: null,
-  search: "",
-  tab: "treatments",
-  selTx: null,
-  selRc: null,
-  selAttn: null,
-};
-
-/** The dataset. Replace it only through setDb/commit, never by mutating it directly. */
-let db = emptyDb();
-
-/** Cached view model. Null means it must be rebuilt. */
-let viewCache = null;
-
-function setDb(next) {
-  db = next;
-  viewCache = null;
-}
-
-function loadDb() {
-  setDb(store.get(dataKey(state.userKey), null) || emptyDb());
-}
-
-function writeDb(next) {
-  try {
-    store.set(dataKey(state.userKey), next);
-    return true;
-  } catch {
-    toast("Could not save: browser storage is full or blocked.");
-    return false;
-  }
-}
-
-
-// ============================================================
-// 3. DATA OPERATIONS
-// ============================================================
-
-/**
- * Apply `mutate` to a copy of the data and keep it only if the save succeeds.
- * Screens never show a change that isn't stored.
- */
-function commit(mutate) {
-  const draft = structuredClone(db);
-  mutate(draft);
-  if (!writeDb(draft)) return false;
-  setDb(draft);
-  return true;
-}
-
-function replaceAll(data) {
-  if (!writeDb(data)) return false;
-  setDb(data);
-  return true;
-}
-
-const addRow = (draft, table, row) => {
-  draft[table].push({ id: draft.nextId++, ...row });
-};
-const findRow = (draft, table, id) => draft[table].find((row) => row.id === id);
-const removeRow = (draft, table, id) => {
-  draft[table] = draft[table].filter((row) => row.id !== id);
-};
-
-function addPatient(rawId) {
-  const identifier = rawId.trim();
-  if (!identifier) return { error: "Enter a patient ID." };
-  if (getView().patientKeys.has(identifier.toLowerCase())) {
-    return { error: "That patient ID already exists." };
-  }
-  let id = null;
-  const saved = commit((d) => {
-    id = d.nextId++;
-    d.patients.push({ id, patientId: identifier, notes: "" });
-  });
-  return saved ? { id } : { error: "Could not save the patient." };
-}
-
-function deletePatient(id) {
-  const saved = commit((d) => {
-    d.treatments = d.treatments.filter((t) => t.patientId !== id);
-    d.recalls = d.recalls.filter((r) => r.patientId !== id);
-    d.patients = d.patients.filter((p) => p.id !== id);
-  });
-  if (!saved) return;
-  state.selectedId = null;
-  state.selTx = state.selRc = null;
-  toast("Patient deleted");
-  renderAll();
-}
-
-function savePatientNotes(id, notes) {
-  if (commit((d) => { const p = findRow(d, "patients", id); if (p) p.notes = notes.trim(); })) {
-    toast("Notes saved");
-  }
-}
-
-function saveTreatment(patientId, id, record) {
-  return commit((d) => {
-    if (id) Object.assign(findRow(d, "treatments", id) || {}, record);
-    else addRow(d, "treatments", { patientId, ...record });
-  });
-}
-
-function deleteTreatment(id) {
-  return commit((d) => removeRow(d, "treatments", id));
-}
-
-function saveRecall(patientId, id, { recallType, intervalMonths, lastVisit, status }) {
-  const data = { recallType, intervalMonths, lastVisit, nextDue: addMonths(lastVisit, intervalMonths), status };
-  return commit((d) => {
-    if (id) Object.assign(findRow(d, "recalls", id) || {}, data);
-    else addRow(d, "recalls", { patientId, ...data });
-  });
-}
-
-function deleteRecall(id) {
-  return commit((d) => removeRow(d, "recalls", id));
-}
-
-function setRecallStatus(id, status) {
-  if (!commit((d) => { const r = findRow(d, "recalls", id); if (r) r.status = status; })) return;
-  toast(`Marked ${status.toLowerCase()}`);
-  renderAll();
-}
-
-// ---------- Authentication (local profiles) ----------
-
-const encoder = new TextEncoder();
-
-const toHex = (buffer) =>
-  [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
-
-const fromHex = (hex) => Uint8Array.from(hex.match(/../g).map((x) => parseInt(x, 16)));
-
-async function hashPassword(password, saltHex) {
-  const salt = saltHex ? fromHex(saltHex) : crypto.getRandomValues(new Uint8Array(16));
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
-    key,
-    256
+async function derive(password, salt) {
+  const material = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveKey"],
   );
-  return { hash: toHex(bits), salt: toHex(salt) };
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: 600000 },
+    material,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
 }
-
-function safeEqual(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-async function createUser(username, password) {
-  username = username.trim();
-  if (username.length < 3) return { ok: false, message: "Username must be at least 3 characters." };
-  if (password.length < 6) return { ok: false, message: "Password must be at least 6 characters." };
-  if (!/^[A-Za-z0-9_.-]+$/.test(username)) {
-    return { ok: false, message: "Username can only contain letters, numbers, _, -, and ." };
-  }
-
-  const users = store.get(USERS_KEY, {});
-  const key = username.toLowerCase();
-  if (users[key]) return { ok: false, message: "That username already exists." };
-
-  const { hash, salt } = await hashPassword(password);
-  users[key] = { username, hash, salt };
-  try {
-    store.set(USERS_KEY, users);
-  } catch {
-    return { ok: false, message: "Browser storage is unavailable, so the account could not be saved." };
-  }
-  return { ok: true, message: "Account created. You can now log in." };
-}
-
-async function authenticate(username, password) {
-  const record = store.get(USERS_KEY, {})[username.trim().toLowerCase()];
-  if (!record) return null;
-  const { hash } = await hashPassword(password, record.salt);
-  return safeEqual(hash, record.hash) ? record.username : null;
-}
-
-function startSession(username) {
-  state.username = username;
-  state.userKey = username.toLowerCase();
-  state.selectedId = null;
-  state.selTx = state.selRc = state.selAttn = null;
-  state.search = "";
-  state.tab = "treatments";
-  try { sessionStorage.setItem(SESSION_KEY, state.userKey); } catch { /* ignore */ }
-  loadDb();
-  render();
-}
-
-function logout() {
-  try { sessionStorage.removeItem(SESSION_KEY); } catch { /* ignore */ }
-  state.username = state.userKey = null;
-  setDb(emptyDb());
-  closeDialog();
-  render();
-}
-
-
-// ============================================================
-// 4. VIEW MODEL
-// ============================================================
-
-/**
- * Derive everything the screens need in one pass over the data.
- * Rebuilt only after a change (commit / load / import), not on every render.
- */
-function buildView() {
-  const today = parseDate(todayStr());
-
-  const patients = [...db.patients].sort((a, b) => collator.compare(a.patientId, b.patientId));
-  const patientById = new Map(patients.map((p) => [p.id, p]));
-  // Sorted by due date once, so every list built from it is already in order.
-  const recalls = [...db.recalls].sort((a, b) => cmpText(a.nextDue, b.nextDue));
-
-  const counts = { overdue: 0, week: 0, month: 0 };
-  const attention = [];
-  for (const r of recalls) {
-    const status = normStatus(r.status);
-    if (CLOSED_STATUSES.has(status)) continue;
-    const days = daysBetween(today, r.nextDue);
-    if (days == null) continue;
-
-    // One pass feeds both the counters and the attention list.
-    if (days < 0) counts.overdue++;
-    else if (days <= 7) counts.week++;
-    else if (days <= 30) counts.month++;
-
-    if (days <= ATTENTION_WINDOW_DAYS) {
-      attention.push({
-        id: r.id,
-        patientPk: r.patientId,
-        patient: patientById.get(r.patientId)?.patientId ?? "?",
-        type: r.recallType,
-        due: r.nextDue,
-        days,
-        status,
-      });
-    }
-  }
-
+async function seal(k, obj, id) {
+  const iv = random(12);
   return {
-    patients,
-    patientById,
-    patientKeys: new Set(patients.map((p) => p.patientId.toLowerCase())),
-    treatmentsByPatient: groupBy(db.treatments, (t) => t.patientId),
-    recallsByPatient: groupBy(recalls, (r) => r.patientId),
-    counts,
-    attention,
+    iv,
+    bytes: new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: enc.encode(id) },
+        k,
+        enc.encode(JSON.stringify(obj)),
+      ),
+    ),
   };
 }
-
-function getView() {
-  if (!viewCache) viewCache = buildView();
-  return viewCache;
-}
-
-// Thin accessors kept for the rest of the app and for tests.
-const dashboardCounts = () => getView().counts;
-const attentionRecalls = () => getView().attention;
-
-
-// ============================================================
-// 5. RENDERING
-// ============================================================
-
-const dialogEl = () => $("#dialog");
-
-function openDialog(title, content) {
-  const dlg = dialogEl();
-  dlg.replaceChildren(
-    h("div", { class: "dialog-head" },
-      h("h2", null, title),
-      h("button", { class: "icon-btn", type: "button", "aria-label": "Close", onclick: closeDialog }, "✕")
+async function unseal(k, { iv, bytes }, id) {
+  return JSON.parse(
+    new TextDecoder().decode(
+      await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: enc.encode(id) },
+        k,
+        bytes,
+      ),
     ),
-    content
-  );
-  if (!dlg.open) dlg.showModal();
-}
-
-function closeDialog() {
-  const dlg = dialogEl();
-  if (dlg && dlg.open) dlg.close();
-}
-
-function confirmDialog(message, confirmLabel, onConfirm) {
-  openDialog("Please confirm",
-    h("div", { class: "dialog-body" },
-      h("p", null, message),
-      h("div", { class: "actions" },
-        h("button", { class: "btn", type: "button", onclick: closeDialog }, "Cancel"),
-        h("button", {
-          class: "btn danger", type: "button",
-          onclick: () => { closeDialog(); onConfirm(); },
-        }, confirmLabel)
-      )
-    )
   );
 }
-
-function field(label, control) {
-  return h("label", { class: "field" }, h("span", null, label), control);
-}
-
-function selectEl(name, options, value) {
-  return h("select", { name },
-    options.map((o) => h("option", { value: String(o), selected: String(o) === String(value) }, String(o)))
-  );
-}
-
-function formActions(submitLabel) {
-  return h("div", { class: "actions" },
-    h("button", { class: "btn", type: "button", onclick: closeDialog }, "Cancel"),
-    h("button", { class: "btn primary", type: "submit" }, submitLabel)
-  );
-}
-
-// ---------- Dialog forms ----------
-
-function newPatientDialog() {
-  const error = h("p", { class: "form-error", role: "alert" });
-  const form = h("form", {
-    class: "dialog-body",
-    onsubmit: (e) => {
-      e.preventDefault();
-      const result = addPatient(e.currentTarget.elements.patientId.value);
-      if (result.error) { error.textContent = result.error; return; }
-      state.selectedId = result.id;
-      state.selTx = state.selRc = null;
-      closeDialog();
-      renderAll();
-    },
-  },
-    field("Internal patient ID", h("input", { type: "text", name: "patientId", autocomplete: "off", required: true })),
-    error,
-    formActions("Save patient")
-  );
-  openDialog("New patient", form);
-  form.elements.patientId.focus();
-}
-
-function treatmentDialog(patientId, tx) {
-  const error = h("p", { class: "form-error", role: "alert" });
-  const form = h("form", {
-    class: "dialog-body",
-    onsubmit: (e) => {
-      e.preventDefault();
-      const f = e.currentTarget.elements;
-      const record = {
-        tooth: f.tooth.value.trim(),
-        treatment: f.treatment.value.trim(),
-        priority: f.priority.value,
-        status: f.status.value,
-        notes: f.notes.value.trim(),
-      };
-      if (!record.treatment) { error.textContent = "Enter a treatment."; return; }
-      if (!saveTreatment(patientId, tx?.id ?? null, record)) return;
-      closeDialog();
-      renderAll();
-    },
-  },
-    field("Tooth", h("input", { type: "text", name: "tooth", value: tx?.tooth || "", autocomplete: "off" })),
-    field("Treatment", h("input", { type: "text", name: "treatment", value: tx?.treatment || "", autocomplete: "off" })),
-    h("div", { class: "field-pair" },
-      field("Priority", selectEl("priority", PRIORITIES, tx?.priority || "Medium")),
-      field("Status", selectEl("status", TREATMENT_STATUSES, tx?.status || "Planned"))
-    ),
-    field("Notes", h("textarea", { name: "notes" }, tx?.notes || "")),
-    error,
-    formActions("Save treatment")
-  );
-  openDialog(tx ? "Edit treatment" : "Add treatment", form);
-}
-
-function recallDialog(patientId, recall) {
-  const error = h("p", { class: "form-error", role: "alert" });
-  const preview = h("p", { class: "muted small" });
-
-  const form = h("form", {
-    class: "dialog-body",
-    onsubmit: (e) => {
-      e.preventDefault();
-      const f = e.currentTarget.elements;
-      if (!parseDate(f.lastVisit.value)) { error.textContent = "Choose a valid last visit date."; return; }
-      const saved = saveRecall(patientId, recall?.id ?? null, {
-        recallType: f.recallType.value,
-        intervalMonths: Number(f.interval.value),
-        lastVisit: f.lastVisit.value,
-        status: f.status.value,
-      });
-      if (!saved) return;
-      closeDialog();
-      renderAll();
-    },
-  },
-    field("Recall type", selectEl("recallType", RECALL_TYPES, recall?.recallType || "POE")),
-    h("div", { class: "field-pair" },
-      field("Interval (months)", selectEl("interval", RECALL_INTERVALS, recall?.intervalMonths || 6)),
-      field("Last visit", h("input", { type: "date", name: "lastVisit", value: recall?.lastVisit || todayStr(), required: true }))
-    ),
-    field("Status", selectEl("status", RECALL_STATUSES, normStatus(recall?.status))),
-    preview,
-    error,
-    formActions("Save recall")
-  );
-
-  const updatePreview = () => {
-    const f = form.elements;
-    const due = addMonths(f.lastVisit.value, Number(f.interval.value));
-    preview.textContent = due
-      ? `Next due: ${due} (${timingText(daysUntil(due)).toLowerCase()}), calculated from last visit + interval.`
-      : "Choose a valid last visit date.";
-  };
-  form.addEventListener("input", updatePreview);
-  updatePreview();
-
-  openDialog(recall ? "Edit recall" : "Add recall", form);
-}
-
-// ---------- Screens ----------
-
-/** Full rebuild, used at login, logout and startup. */
-function render() {
-  const app = $("#app");
-  if (!state.userKey) {
-    app.replaceChildren(loginView());
-    return;
-  }
-  app.replaceChildren(appShell());
-  renderAll();
-}
-
-/** Refresh the data-driven parts. Everything uses the same cached view. */
-function renderAll() {
-  const v = getView();
-  renderList(v);
-  renderDashboard(v);
-  renderDetail(v);
-}
-
-function selectPatient(id) {
-  state.selectedId = id;
-  state.selTx = state.selRc = null;
-  renderAll();
-}
-
-// ---------- Login ----------
-
-function loginView() {
-  const isLogin = state.authMode === "login";
-  const error = h("p", { class: "form-error", role: "alert" });
-
-  const tabs = h("div", { class: "tabs", role: "tablist" },
-    [["login", "Log in"], ["create", "Create account"]].map(([mode, label]) =>
-      h("button", {
-        class: "tab" + (state.authMode === mode ? " active" : ""),
-        type: "button",
-        "aria-selected": String(state.authMode === mode),
-        onclick: () => { state.authMode = mode; render(); },
-      }, label)
-    )
-  );
-
-  const onSubmit = async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget;
-    const f = form.elements;
-    const button = form.querySelector("button[type=submit]");
-    button.disabled = true;
-    error.textContent = "";
-    try {
-      if (isLogin) {
-        const user = await authenticate(f.username.value, f.password.value);
-        if (user) startSession(user);
-        else error.textContent = "Invalid username or password.";
-      } else if (f.password.value !== f.confirm.value) {
-        error.textContent = "Passwords do not match.";
-      } else {
-        const result = await createUser(f.username.value, f.password.value);
-        if (result.ok) {
-          state.authMode = "login";
-          render();
-          toast(result.message);
-        } else {
-          error.textContent = result.message;
-        }
-      }
-    } finally {
-      button.disabled = false;
-    }
-  };
-
-  const form = h("form", { onsubmit: onSubmit },
-    field(isLogin ? "Username" : "Choose a username",
-      h("input", { type: "text", name: "username", autocomplete: "username", required: true })),
-    field(isLogin ? "Password" : "Choose a password",
-      h("input", { type: "password", name: "password", autocomplete: isLogin ? "current-password" : "new-password", required: true })),
-    !isLogin && field("Confirm password",
-      h("input", { type: "password", name: "confirm", autocomplete: "new-password", required: true })),
-    error,
-    h("button", { class: "btn primary block", type: "submit" }, isLogin ? "Log in" : "Create account")
-  );
-
-  return h("div", { class: "login-wrap" },
-    h("div", { class: "card login-card" },
-      h("h1", null, "🦷 Dental Case Tracker"),
-      h("p", { class: "muted" }, "Sign in to open your patient list."),
-      tabs,
-      form,
-      h("p", { class: "login-note" },
-        "Accounts and data are stored only in this browser. Nothing is sent to a server. " +
-        "Use Export backup in the sidebar to keep a copy.")
-    )
-  );
-}
-
-// ---------- App shell and sidebar ----------
-
-function appShell() {
-  const fileInput = h("input", {
-    type: "file", accept: "application/json,.json", hidden: true, onchange: importBackup,
+function request(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
   });
-
-  const sidebar = h("aside", { class: "sidebar" },
-    h("div", { class: "brand" },
-      h("span", { class: "logo" }, "🦷"),
-      h("div", null,
-        h("strong", null, "Patient Tracker"),
-        h("div", { class: "muted small" }, `Signed in as ${state.username}`)
-      )
-    ),
-    h("button", { class: "btn primary block", type: "button", onclick: newPatientDialog }, "＋ New patient"),
-    h("input", {
-      type: "search", class: "input", placeholder: "Search patient ID…", "aria-label": "Search patients",
-      value: state.search,
-      oninput: (e) => { state.search = e.target.value; renderList(); },
-    }),
-    h("div", { id: "patient-count", class: "muted small" }),
-    h("div", { id: "patient-list", class: "patient-list" }),
-    h("div", { class: "sidebar-foot" },
-      h("button", { class: "btn block", type: "button", onclick: exportBackup }, "Export backup"),
-      h("button", { class: "btn block", type: "button", onclick: () => fileInput.click() }, "Import backup"),
-      fileInput,
-      h("button", { class: "btn ghost block", type: "button", onclick: logout }, "Log out")
-    )
-  );
-
-  const main = h("main", { class: "main" },
-    h("h1", null, "Dental Case Tracker"),
-    h("section", { id: "dashboard" }),
-    h("section", { id: "detail" })
-  );
-
-  return h("div", { class: "layout" }, sidebar, main);
 }
-
-function renderList(v = getView()) {
-  const query = state.search.trim().toLowerCase();
-  const patients = query
-    ? v.patients.filter((p) => p.patientId.toLowerCase().includes(query))
-    : v.patients;
-
-  $("#patient-count").textContent = `${patients.length} patient${patients.length === 1 ? "" : "s"}`;
-
-  const nodes = patients.length
-    ? patients.map((p) =>
-        h("button", {
-          class: "patient-btn" + (p.id === state.selectedId ? " active" : ""),
-          type: "button",
-          onclick: () => selectPatient(p.id),
-        }, p.patientId))
-    : [h("p", { class: "muted small empty" }, "No patients found.")];
-
-  $("#patient-list").replaceChildren(...nodes);
+function write(rows, replace = false) {
+  return new Promise((ok, fail) => {
+    const tx = vault.transaction("rows", "readwrite"),
+      store = tx.objectStore("rows");
+    tx.oncomplete = ok;
+    tx.onabort = () => fail(tx.error || Error("Save failed"));
+    try {
+      if (replace) store.clear();
+      for (const [id, value] of rows)
+        value ? store.put(value, id) : store.delete(id);
+    } catch (e) {
+      tx.abort();
+      fail(e);
+    }
+  });
 }
-
-// ---------- Shared table and metric helpers ----------
-
-function dataTable(columns, rows, selectedId, onSelect) {
-  return h("div", { class: "table-wrap" },
-    h("table", null,
-      h("thead", null, h("tr", null, columns.map((c) => h("th", null, c.label)))),
-      h("tbody", null,
-        rows.map((row) => {
-          const toggle = () => onSelect(row.id === selectedId ? null : row.id);
-          return h("tr", {
-            class: row.id === selectedId ? "selected" : "",
-            tabIndex: 0,
-            "aria-selected": String(row.id === selectedId),
-            onclick: toggle,
-            onkeydown: (e) => {
-              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
-            },
-          }, columns.map((c) =>
-            h("td", { class: c.wrap ? "wrap" : "" }, c.render ? c.render(row) : (row[c.key] ?? ""))
-          ));
-        })
-      )
-    )
+async function login(form, create) {
+  const name = form.user.value.trim().toLowerCase(),
+    pass = form.password.value;
+  check(
+    name && (!create || pass.length >= 12),
+    "Use a username and a password of at least 12 characters.",
   );
-}
-
-function metric(label, value, tone) {
-  return h("div", { class: `metric ${tone || ""}` },
-    h("div", { class: "metric-label" }, label),
-    h("div", { class: "metric-value" }, String(value))
+  check(
+    crypto.subtle && navigator.locks,
+    "Open on localhost or HTTPS in a modern browser.",
   );
-}
-
-// ---------- Dashboard ----------
-
-function renderDashboard(v = getView()) {
-  const root = $("#dashboard");
-  const rows = v.attention;
-
-  state.selAttn = rows.some((r) => r.id === state.selAttn) ? state.selAttn : null;
-  const chosen = rows.find((r) => r.id === state.selAttn) || null;
-
-  let body;
-  if (!rows.length) {
-    body = h("p", { class: "muted" }, `Nothing overdue or due in the next ${ATTENTION_WINDOW_DAYS} days.`);
-  } else {
-    body = h("div", null,
-      dataTable(
-        [
-          { label: "Patient", key: "patient" },
-          { label: "Recall", key: "type" },
-          { label: "Due", key: "due" },
-          { label: "Timing", render: (r) => badge(timingText(r.days), r.days <= 0 ? "red" : "amber") },
-          { label: "Status", render: (r) => badge(r.status, RECALL_TONE[r.status]) },
-        ],
-        rows,
-        state.selAttn,
-        (id) => { state.selAttn = id; renderDashboard(v); }
-      ),
-      h("div", { class: "row-actions" },
-        h("button", {
-          class: "btn", type: "button", disabled: !chosen,
-          onclick: () => selectPatient(chosen.patientPk),
-        }, "Open patient"),
-        h("button", {
-          class: "btn", type: "button", disabled: !chosen,
-          onclick: () => setRecallStatus(chosen.id, "Contacted"),
-        }, "Mark contacted"),
-        h("button", {
-          class: "btn", type: "button", disabled: !chosen,
-          onclick: () => setRecallStatus(chosen.id, "Scheduled"),
-        }, "Mark scheduled")
-      ),
-      h("p", { class: "hint" }, "Select a row to act on it.")
-    );
-  }
-
-  const { overdue, week, month } = v.counts;
-  root.replaceChildren(
-    h("div", { class: "metrics" },
-      metric("Overdue", overdue, overdue ? "red" : ""),
-      metric("Due this week", week),
-      metric("Due this month", month),
-      metric("Patients", v.patients.length)
-    ),
-    h("details", { class: "card attention", open: rows.length > 0 },
-      h("summary", null, `🔔 Recalls needing attention${rows.length ? ` (${rows.length})` : ""}`),
-      body
-    )
+  await new Promise((ok, fail) =>
+    navigator.locks
+      .request("dental3-" + name, { ifAvailable: true }, (lock) => {
+        if (!lock)
+          return fail(Error("Lock the other tab before opening this account."));
+        return new Promise((done) => {
+          release = done;
+          ok();
+        });
+      })
+      .catch(fail),
   );
-}
-
-// ---------- Patient details ----------
-
-function renderDetail(v = getView()) {
-  const root = $("#detail");
-  const patient = v.patientById.get(state.selectedId);
-
-  if (!patient) {
-    state.selectedId = null;
-    root.replaceChildren(h("div", { class: "card empty-state" }, "Select a patient from the sidebar, or add a new one."));
-    return;
-  }
-
-  const tabs = [
-    ["treatments", "🦷 Restorative needs"],
-    ["recalls", "📅 Recalls"],
-    ["notes", "📝 Notes"],
-  ];
-
-  const panel =
-    state.tab === "recalls" ? recallsPanel(patient, v) :
-    state.tab === "notes" ? notesPanel(patient) :
-    treatmentsPanel(patient, v);
-
-  root.replaceChildren(
-    h("div", { class: "detail-head" },
-      h("h2", null, `Patient ${patient.patientId}`),
-      h("button", {
-        class: "btn danger", type: "button",
-        onclick: () => confirmDialog(
-          `Delete patient ${patient.patientId} along with all of their treatments and recalls? This cannot be undone.`,
-          "Yes, delete",
-          () => deletePatient(patient.id)
+  try {
+    const req = indexedDB.open("dental3-" + name, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("rows");
+    vault = await request(req);
+    const store = vault.transaction("rows").objectStore("rows");
+    const [ids, values] = await Promise.all([
+      request(store.getAllKeys()),
+      request(store.getAll()),
+    ]);
+    let meta = values[ids.indexOf("meta")];
+    if (create) {
+      check(!ids.length, "Account already exists. Choose Unlock.");
+      const salt = random(16);
+      key = await derive(pass, salt);
+      meta = { salt, ...(await seal(key, name, "meta")) };
+      await write([["meta", meta]]);
+    } else {
+      check(
+        meta,
+        "Account unavailable here. Check the address, browser profile and username. For v2, create a new account and restore your backup.",
+      );
+      key = await derive(pass, meta.salt);
+      check((await unseal(key, meta, "meta")) === name, "Incorrect account.");
+      const pairs = await Promise.all(
+        ids.map(async (id, i) =>
+          id === "meta" ? null : [id, await unseal(key, values[i], id)],
         ),
-      }, "Delete patient")
-    ),
-    h("div", { class: "card" },
-      h("div", { class: "tabs", role: "tablist" },
-        tabs.map(([key, label]) =>
-          h("button", {
-            class: "tab" + (state.tab === key ? " active" : ""),
-            type: "button",
-            "aria-selected": String(state.tab === key),
-            onclick: () => { state.tab = key; renderDetail(); },
-          }, label)
-        )
-      ),
-      panel
-    )
-  );
-}
-
-function treatmentsPanel(patient, v) {
-  const rows = v.treatmentsByPatient.get(patient.id) || [];
-  const chosen = rows.find((t) => t.id === state.selTx) || null;
-  state.selTx = chosen ? chosen.id : null;
-
-  return h("div", null,
-    rows.length
-      ? dataTable(
-          [
-            { label: "Tooth", key: "tooth" },
-            { label: "Treatment", key: "treatment" },
-            { label: "Priority", render: (t) => badge(t.priority, PRIORITY_TONE[t.priority] || "gray") },
-            { label: "Status", render: (t) => badge(t.status, TREATMENT_TONE[t.status] || "gray") },
-            { label: "Notes", key: "notes", wrap: true },
-          ],
-          rows,
-          state.selTx,
-          (id) => { state.selTx = id; renderDetail(); }
-        )
-      : h("p", { class: "muted" }, "No restorative needs recorded."),
-    rows.length ? h("p", { class: "hint" }, "Select a row to edit or delete it.") : null,
-    h("div", { class: "row-actions" },
-      h("button", { class: "btn primary", type: "button", onclick: () => treatmentDialog(patient.id) }, "＋ Add treatment"),
-      h("button", {
-        class: "btn", type: "button", disabled: !chosen,
-        onclick: () => treatmentDialog(patient.id, chosen),
-      }, "Edit"),
-      h("button", {
-        class: "btn", type: "button", disabled: !chosen,
-        onclick: () => {
-          const id = chosen.id;
-          confirmDialog("Delete this treatment?", "Delete", () => {
-            if (!deleteTreatment(id)) return;
-            state.selTx = null;
-            renderAll();
-          });
-        },
-      }, "Delete")
-    )
-  );
-}
-
-function recallsPanel(patient, v) {
-  const rows = v.recallsByPatient.get(patient.id) || [];
-  const chosen = rows.find((r) => r.id === state.selRc) || null;
-  state.selRc = chosen ? chosen.id : null;
-
-  return h("div", null,
-    rows.length
-      ? dataTable(
-          [
-            { label: "Recall", key: "recallType" },
-            { label: "Interval", render: (r) => (r.intervalMonths ? `${r.intervalMonths} months` : "") },
-            { label: "Last visit", key: "lastVisit" },
-            { label: "Next due", key: "nextDue" },
-            { label: "Status", render: (r) => badge(normStatus(r.status), RECALL_TONE[normStatus(r.status)]) },
-            {
-              label: "Urgency",
-              render: (r) => {
-                const u = urgency(daysUntil(r.nextDue), normStatus(r.status));
-                return badge(u.label, u.tone);
-              },
-            },
-          ],
-          rows,
-          state.selRc,
-          (id) => { state.selRc = id; renderDetail(); }
-        )
-      : h("p", { class: "muted" }, "No recalls recorded."),
-    rows.length ? h("p", { class: "hint" }, "Select a row to edit or delete it.") : null,
-    h("div", { class: "row-actions" },
-      h("button", { class: "btn primary", type: "button", onclick: () => recallDialog(patient.id) }, "＋ Add recall"),
-      h("button", {
-        class: "btn", type: "button", disabled: !chosen,
-        onclick: () => recallDialog(patient.id, chosen),
-      }, "Edit"),
-      h("button", {
-        class: "btn", type: "button", disabled: !chosen,
-        onclick: () => {
-          const id = chosen.id;
-          confirmDialog("Delete this recall?", "Delete", () => {
-            if (!deleteRecall(id)) return;
-            state.selRc = null;
-            renderAll();
-          });
-        },
-      }, "Delete")
-    )
-  );
-}
-
-function notesPanel(patient) {
-  const area = h("textarea", {
-    class: "input notes-area", "aria-label": "Patient notes", placeholder: "Notes about this patient…",
-  }, patient.notes || "");
-  return h("div", null,
-    area,
-    h("button", {
-      class: "btn primary", type: "button",
-      onclick: () => savePatientNotes(patient.id, area.value),
-    }, "Save notes")
-  );
-}
-
-
-// ============================================================
-// 6. BACKUP, STARTUP
-// ============================================================
-
-function exportBackup() {
-  const payload = {
-    app: "dental-patient-tracker",
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    data: db,
-  };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
-  const link = h("a", { href: url, download: `dental-tracker-backup-${todayStr()}.json` });
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-/** Validate and normalize imported data so a bad file can't corrupt the app. */
-function sanitizeData(raw) {
-  if (!raw || !Array.isArray(raw.patients)) {
-    throw new Error("This file doesn't look like a Dental Case Tracker backup.");
-  }
-  const str = (v) => (v == null ? "" : String(v));
-  const int = (v) => {
-    const n = Number(v);
-    if (!Number.isInteger(n)) throw new Error("The backup file contains an invalid ID.");
-    return n;
-  };
-
-  const patients = raw.patients.map((p) => ({ id: int(p.id), patientId: str(p.patientId).trim(), notes: str(p.notes) }));
-  if (patients.some((p) => !p.patientId)) throw new Error("The backup file has a patient with no ID.");
-  if (new Set(patients.map((p) => p.id)).size !== patients.length ||
-      new Set(patients.map((p) => p.patientId.toLowerCase())).size !== patients.length) {
-    throw new Error("The backup file contains duplicate patients.");
-  }
-  const known = new Set(patients.map((p) => p.id));
-
-  const treatments = (raw.treatments || [])
-    .filter((t) => known.has(Number(t.patientId)))
-    .map((t) => ({
-      id: int(t.id), patientId: int(t.patientId),
-      tooth: str(t.tooth), treatment: str(t.treatment),
-      priority: PRIORITIES.includes(t.priority) ? t.priority : "Medium",
-      status: TREATMENT_STATUSES.includes(t.status) ? t.status : "Planned",
-      notes: str(t.notes),
-    }));
-
-  const recalls = (raw.recalls || [])
-    .filter((r) => known.has(Number(r.patientId)))
-    .map((r) => {
-      const intervalMonths = RECALL_INTERVALS.includes(Number(r.intervalMonths)) ? Number(r.intervalMonths) : 6;
-      const lastVisit = parseDate(r.lastVisit) ? r.lastVisit : "";
-      return {
-        id: int(r.id), patientId: int(r.patientId),
-        recallType: RECALL_TYPES.includes(r.recallType) ? r.recallType : "Other",
-        intervalMonths, lastVisit,
-        nextDue: parseDate(r.nextDue) ? r.nextDue : addMonths(lastVisit, intervalMonths),
-        status: normStatus(r.status),
-      };
-    });
-
-  const maxId = Math.max(0, ...patients.map((p) => p.id), ...treatments.map((t) => t.id), ...recalls.map((r) => r.id));
-  return { nextId: maxId + 1, patients, treatments, recalls };
-}
-
-function importBackup(event) {
-  const file = event.target.files[0];
-  event.target.value = "";
-  if (!file) return;
-
-  const reader = new FileReader();
-  reader.onerror = () => toast("Could not read that file.");
-  reader.onload = () => {
-    let data;
-    try {
-      const parsed = JSON.parse(reader.result);
-      data = sanitizeData(parsed.data || parsed);
-    } catch (err) {
-      toast(err instanceof SyntaxError ? "That file isn't valid JSON." : err.message);
-      return;
+      );
+      records = new Map(pairs.filter(Boolean));
+      sorted = undefined;
     }
-    confirmDialog(
-      `Replace all current data with the backup (${data.patients.length} patients)? This cannot be undone.`,
-      "Replace data",
-      () => {
-        if (!replaceAll(data)) return;
-        state.selectedId = null;
-        state.selTx = state.selRc = state.selAttn = null;
-        renderAll();
-        toast("Backup imported");
-      }
+    account = meta;
+    resetTimer();
+    render();
+  } catch (e) {
+    vault?.close();
+    release();
+    key = null;
+    throw e;
+  }
+}
+let deadline = 0;
+document.addEventListener("visibilitychange", () => {
+  if (account && Date.now() >= deadline) lock();
+});
+dialog.addEventListener("cancel", (e) => {
+  if (dialog.inert) e.preventDefault();
+});
+function resetTimer() {
+  if (account) {
+    deadline = Date.now() + 600000;
+    clearTimeout(timer);
+    timer = setTimeout(lock, 600000);
+  }
+}
+for (const event of ["keydown", "pointerdown", "input", "wheel"])
+  document.addEventListener(event, resetTimer);
+function lock() {
+  root.replaceChildren();
+  dialog.close();
+  dialog.replaceChildren();
+  $("#toast").hidden = true;
+  pending.finally(() => location.reload());
+}
+function queue(fn) {
+  const result = pending.then(fn);
+  pending = result.catch(issue);
+  return result;
+}
+async function save(p, remember = true) {
+  const old = records.get(p.id);
+  await write([[p.id, await seal(key, p, p.id)]]);
+  if (remember) undo = { id: p.id, old };
+  else undo = undefined;
+  records.set(p.id, p);
+  sorted = undefined;
+}
+async function replace(next) {
+  const rows = await Promise.all(
+    [...next].map(async ([id, p]) => [id, await seal(key, p, id)]),
+  );
+  await write([["meta", account], ...rows], true);
+  undo = { all: records };
+  records = next;
+  sorted = undefined;
+  selected = null;
+}
+async function revert() {
+  if (!undo) return;
+  const { all, id, old } = undo;
+  if (all) await replace(all);
+  else if (old) {
+    await save(old, false);
+    if (old.deleted) selected = null;
+  } else {
+    await write([[id, null]]);
+    records.delete(id);
+    sorted = undefined;
+    selected = null;
+  }
+  undo = null;
+  render();
+  notice("Change undone");
+}
+const empty = (patientId) => ({
+  id: uid(),
+  patientId,
+  notes: "",
+  alerts: "",
+  phone: "",
+  items: [],
+});
+function legacy(data) {
+  const db = sanitizeData(data),
+    byId = new Map(
+      db.patients.map((p) => [p.id, { ...empty(p.patientId), notes: p.notes }]),
     );
+  for (const [type, rows] of [
+    ["Treatment", db.treatments],
+    ["Recall", db.recalls],
+  ])
+    for (const r of rows)
+      byId.get(r.patientId).items.push({ ...r, id: uid(), type });
+  return [...byId.values()];
+}
+const encode64 = (a) => {
+  let b = "";
+  for (let i = 0; i < a.length; i += 8192)
+    b += String.fromCharCode(...a.subarray(i, i + 8192));
+  return btoa(b);
+};
+const decode64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function backup(password) {
+  const salt = random(16),
+    box = await seal(
+      await derive(password, salt),
+      [...records.values()],
+      "backup3",
+    );
+  const a = document.createElement("a");
+  a.download = "Midnight-" + todayStr() + ".json";
+  a.href = URL.createObjectURL(
+    new Blob(
+      [
+        JSON.stringify({
+          version: 3,
+          salt: encode64(salt),
+          iv: encode64(box.iv),
+          bytes: encode64(box.bytes),
+        }),
+      ],
+      { type: "application/json" },
+    ),
+  );
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+async function restore(file, password) {
+  const obj = JSON.parse(await file.text());
+  const list =
+    obj.version === 3
+      ? await unseal(
+          await derive(password, decode64(obj.salt)),
+          { iv: decode64(obj.iv), bytes: decode64(obj.bytes) },
+          "backup3",
+        )
+      : legacy(obj.data ?? obj);
+  const next = new Map(list.map((p) => [p.id, p]));
+  check(
+    next.size === list.length &&
+      list.every(
+        (p) =>
+          valid(p.id) &&
+          Array.isArray(p.items) &&
+          p.items.every((i) => valid(i.id)),
+      ),
+    "Invalid records.",
+  );
+  if (
+    !confirm(
+      "Replace all records with " +
+        list.length +
+        " patients including archived records? Export a backup first. Undo is available until the next edit or lock.",
+    )
+  )
+    return;
+  await replace(next);
+  page = "Patients";
+  term = "";
+  notice("Backup restored");
+}
+const valid = (id) => /^[0-9a-f-]{36}$/.test(id);
+const btn = (label, action, id = "", cls = "") =>
+  `<button class="${cls}" data-act="${action}" data-id="${id}">${label}</button>`;
+const primary = (label, action, id) => btn(label, action, id, "primary");
+const field = (label, name, value = "", type = "text", attrs = "required") =>
+  `<label>${label}<input type="${type}" name="${name}" value="${esc(value)}" ${attrs}></label>`;
+const area = (label, name, value) =>
+  `<label>${label}<textarea name="${name}">${esc(value)}</textarea></label>`;
+const select = (label, name, options, current) =>
+  `<label>${label}<select name="${name}">${options.map((x) => `<option value="${x}" ${x == current ? "selected" : ""}>${x}</option>`).join("")}</select></label>`;
+function modal(title, body, submit, run) {
+  dialog.innerHTML = `<form><h2>${title}</h2>${body}<p role="alert" id="error"></p><footer><button type="button" data-act="cancel">Cancel</button><button class="primary">${submit}</button></footer></form>`;
+  dialog.showModal();
+  dialog.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    const f = e.target,
+      d = Object.fromEntries(new FormData(f));
+    dialog.inert = true;
+    queue(async () => {
+      await run(d);
+      dialog.close();
+      dialog.replaceChildren();
+      render();
+    })
+      .catch(() => {})
+      .finally(() => (dialog.inert = false));
   };
-  reader.readAsText(file);
 }
-
-function init() {
-  const dlg = dialogEl();
-  // Clicking the dimmed backdrop closes the dialog.
-  dlg.addEventListener("click", (e) => { if (e.target === dlg) closeDialog(); });
-
-  // Keep several open tabs in sync.
-  window.addEventListener("storage", (e) => {
-    if (state.userKey && e.key === dataKey(state.userKey)) {
-      closeDialog();
-      loadDb();
-      renderAll();
+const active = () => [...records.values()].filter((p) => !p.deleted);
+const patient = () => records.get(selected);
+function editPatient(p = empty("")) {
+  modal(
+    p.patientId ? "Patient details" : "New patient",
+    field(
+      "Patient ID",
+      "patientId",
+      p.patientId,
+      "text",
+      'required maxlength="100"',
+    ) +
+      field(
+        "Phone number (optional)",
+        "phone",
+        p.phone,
+        "tel",
+        'maxlength="50"',
+      ) +
+      area(
+        "Medical alerts · allergies, medications, conditions",
+        "alerts",
+        p.alerts,
+      ),
+    "Save patient",
+    async (d) => {
+      d.patientId = d.patientId.trim();
+      check(
+        d.patientId &&
+          ![...records.values()].some(
+            (x) => x.id !== p.id && !collator.compare(x.patientId, d.patientId),
+          ),
+        "Enter a unique patient ID. Check the recycle bin too.",
+      );
+      await save({ ...p, ...d });
+      previous = null;
+      timeline = "All";
+      window.scrollTo(0, 0);
+      selected = p.id;
+      page = "Patients";
+      term = "";
+    },
+  );
+}
+const types = ["Treatment", "Recall", "Visit"];
+const minutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+function conflict(a, b) {
+  if (
+    a.type !== "Visit" ||
+    b.type !== "Visit" ||
+    a.id === b.id ||
+    a.date !== b.date ||
+    [a.status, b.status].includes("Cancelled")
+  )
+    return false;
+  return (
+    minutes(a.time) < minutes(b.time) + Number(b.duration) &&
+    minutes(b.time) < minutes(a.time) + Number(a.duration)
+  );
+}
+function editItem(type, i = {}, p = patient()) {
+  let body = "";
+  if (type === "Treatment")
+    body =
+      field("Treatment", "treatment", i.treatment) +
+      field("Tooth / area", "tooth", i.tooth, "text", "") +
+      select("Priority", "priority", PRIORITIES, i.priority || "Medium") +
+      select("Status", "status", TREATMENT_STATUSES, i.status) +
+      field("Treatment date", "date", i.date || todayStr(), "date") +
+      area("Notes", "notes", i.notes);
+  if (type === "Recall")
+    body =
+      select("Recall type", "recallType", RECALL_TYPES, i.recallType) +
+      field("Last visit", "lastVisit", i.lastVisit || todayStr(), "date") +
+      select(
+        "Interval in months",
+        "intervalMonths",
+        RECALL_INTERVALS,
+        i.intervalMonths ?? 6,
+      ) +
+      field(
+        "Due date",
+        "nextDue",
+        i.nextDue || addMonths(todayStr(), 6),
+        "date",
+      ) +
+      select("Status", "status", RECALL_STATUSES, i.status);
+  if (type === "Visit")
+    body =
+      field("Reason", "reason", i.reason || "Follow-up") +
+      field("Visit date", "date", i.date || date, "date") +
+      field("Start", "time", i.time || "09:00", "time") +
+      field(
+        "Minutes",
+        "duration",
+        i.duration || 30,
+        "number",
+        'min="1" max="720" required',
+      ) +
+      select(
+        "Status",
+        "status",
+        ["Booked", "Completed", "Cancelled", "No show"],
+        i.status,
+      );
+  modal(
+    (i.id ? "Edit " : "New ") + type.toLowerCase() + " · " + esc(p.patientId),
+    body,
+    "Save",
+    async (d) => {
+      const item = { ...d, type, id: i.id || uid() };
+      check(parseDate(item.date || item.nextDue), "Choose a valid date.");
+      if (type === "Visit") {
+        check(
+          minutes(item.time) + Number(item.duration) <= 1440,
+          "Visit must end by midnight.",
+        );
+        check(
+          !active().some((x) =>
+            x.items.some((j) => !j.deleted && conflict(item, j)),
+          ),
+          "This time overlaps another visit. Choose a different slot.",
+        );
+      }
+      const current = records.get(p.id);
+      await save({
+        ...current,
+        items: [item, ...current.items.filter((j) => j.id !== i.id)],
+      });
+      if (type === "Visit" && page === "Calendar") date = item.date;
+      if (patient()) timeline = "All";
+      if (type === "Recall" && page === "Recalls") filter = "All open";
+      if (!matchMedia("(max-width:760px)").matches) notice(type + " saved");
+      if (
+        type === "Treatment" &&
+        item.status === "Completed" &&
+        i.status !== "Completed" &&
+        confirm("Treatment saved. Book a follow-up now?")
+      )
+        setTimeout(
+          () => editItem("Visit", { date: todayStr() }, records.get(p.id)),
+          0,
+        );
+    },
+  );
+  if (type === "Recall") {
+    const f = dialog.querySelector("form").elements;
+    f.lastVisit.onchange = f.intervalMonths.onchange = () =>
+      (f.nextDue.value = addMonths(f.lastVisit.value, +f.intervalMonths.value));
+  }
+}
+const views = [
+  "Today",
+  "Patients",
+  "Calendar",
+  "Recalls",
+  "Recycle bin",
+];
+const paths = [
+  "M3 10 12 3l9 7v11h-7v-7h-4v7H3Z",
+  "M16 21v-2a6 6 0 0 0-6-6H8a6 6 0 0 0-6 6v2 M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M17 4q6 4 0 7m1 3q4 1 4 7",
+  "M4 5h16v16H4Z M4 10h16 M8 3v4 M16 3v4",
+  "M4 11a8 8 0 1 1 2 7 M4 5v6h6 M12 8v5l3 2",
+];
+const icon = (n) =>
+  `<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[n]}"/></svg>`;
+let previous = null,
+  timeline = "All";
+const stamp = (i) => i.nextDue || i.date || "";
+const title = (i) => i.treatment || i.recallType || i.reason || i.type;
+const urgent = (i) =>
+  i.type === "Treatment" &&
+  i.priority === "High" &&
+  !["Completed", "Referred"].includes(i.status);
+const openRecall = (i) => i.type === "Recall" && !CLOSED_STATUSES.has(i.status);
+const tag = (s, c = "") => `<span class="tag ${c}">${esc(s)}</span>`;
+const blank = (s) => `<p class="empty">${s}</p>`;
+const alertBox = (p) =>
+  p.alerts
+    ? `<p class="alert"><strong>Medical alerts</strong> · ${esc(p.alerts)}</p>`
+    : "";
+function row(p, i, detail = false) {
+  const days = daysUntil(i.nextDue),
+    late = openRecall(i) && days !== null && days < 0;
+  const attrs = i.deleted ? "" : `data-entry="${esc(p.id + i.id)}" tabindex="0" title="Double-click, tap or press Enter to edit"`;
+  return `<article ${attrs}><div>${detail ? "" : btn(esc(p.patientId), "open", p.id, "link")} <strong>${esc(title(i))}</strong> ${i.tooth ? " · " + esc(i.tooth) : ""}
+ <small>${esc(stamp(i) || "Date unavailable")} ${i.time ? esc(i.time + " · " + i.duration + " min") : ""} ${late ? " · " + -days + " days overdue" : ""}</small>${detail && i.notes ? `<p>${esc(i.notes)}</p>` : ""}</div>
+ <footer>${tag([i.priority, i.status].filter(Boolean).join(" · "), urgent(i) || late ? "red" : i.status === "Completed" ? "green" : "")}${i.deleted ? btn("Restore", "recover", p.id + i.id) : (detail ? btn("Remove", "remove", p.id + i.id) : "")}</footer></article>`;
+}
+function rows(entries, msg = "Nothing due here.") {
+  return (
+    entries
+      .slice(0, limit)
+      .map(([p, i]) => row(p, i))
+      .join("") + (entries.length > limit ? btn("Show more", "more") : "") ||
+    blank(msg)
+  );
+}
+function profile(p) {
+  const items = p.items
+    .filter((i) => !i.deleted)
+    .sort((a, b) => stamp(b).localeCompare(stamp(a)));
+  const shown = items.filter((i) => timeline === "All" || i.type === timeline);
+  return `<header>${btn("← " + (previous?.term ? "Search results" : previous?.page || "Patients"), "back", "", "plain")}<footer>${btn("Edit details", "details")}${btn("Print summary", "summary")}${btn("Treatment plan", "plan")}</footer></header>
+  <h1>${esc(p.patientId)}</h1>${alertBox(p)}
+ <footer class="quick">${primary("+ Treatment", "Treatment")}${btn("+ Recall", "Recall")}${btn("+ Follow-up", "Visit")}${btn("Notes ↓", "jump")}</footer>
+ <section><header><h2>Timeline</h2><footer class="tabs">${["All", ...types].map((t) => btn(t === "All" ? t : t + "s", "timeline", t, timeline === t ? "active" : "")).join("")}</footer></header>${shown.map((i) => row(p, i, true)).join("") || blank("No entries in this view.")}</section>
+ <section><h2>Patient notes</h2><textarea id="notes" aria-label="Patient notes">${esc(p.draft ?? p.notes)}</textarea><footer><small id="hint">${p.draft != null ? "Recovered draft" : "Saved"}</small>${btn("Discard draft", "discard")}${primary("Save notes", "notes")}</footer></section><footer class="archive">${btn("Archive", "archive")}</footer>`;
+}
+function calendar(visits, counts) {
+  const first = parseDate(date.slice(0, 7) + "-01"),
+    month = first.getUTCMonth();
+  let cells = "<span></span>".repeat((first.getUTCDay() + 6) % 7);
+  while (first.getUTCMonth() === month) {
+    const day = formatDate(first);
+    cells += btn(
+      first.getUTCDate() + (counts.has(day) ? " •" + counts.get(day) : ""),
+      "day",
+      day,
+      day === date ? "primary" : "",
+    );
+    first.setUTCDate(first.getUTCDate() + 1);
+  }
+  return `<section><header>${btn("‹", "day", addMonths(date, -1))}<h2>${parseDate(date).toLocaleDateString("en", { month: "long", year: "numeric", timeZone: "UTC" })}</h2>${btn("›", "day", addMonths(date, 1))}</header><div class="grid">${
+    "M T W T F S S"
+      .split(" ")
+      .map((d) => "<small>" + d + "</small>")
+      .join("") + cells
+  }</div></section><section><header><h2>${date}</h2>${btn("Book this day", "book")}</header>${rows(
+    visits,
+    "No active visits.",
+  )}</section>`;
+}
+let sorted;
+const searchText = new WeakMap();
+function sortedPatients() {
+  return sorted ??= active().sort((a, b) => collator.compare(a.patientId, b.patientId));
+}
+// Saves replace patient objects, so old search text expires with its record.
+function searchable(p) {
+  if (!searchText.has(p)) {
+    const fields = [p.patientId, p.notes, p.alerts, p.phone];
+    for (const i of p.items)
+      if (!i.deleted) fields.push(title(i), i.notes, i.tooth, i.status);
+    searchText.set(p, fields.join(" ").toLowerCase());
+  }
+  return searchText.get(p);
+}
+function content() {
+  if (term || (page === "Patients" && !patient())) {
+    const query = term.toLowerCase();
+    const list = sortedPatients();
+    const matches = query ? list.filter(p => searchable(p).includes(query)) : list;
+    return `<h1>${term ? "Search results" : "Patients"}</h1><section><h2>${matches.length} patients</h2>${
+      matches
+        .slice(0, limit)
+        .map(
+          (p) =>
+            `<article>${btn(esc(p.patientId), "open", p.id, "link")}<footer>${p.alerts ? tag("Medical alert", "red") : ""}${p.draft != null ? tag("Draft") : ""}${btn("Book visit", "direct", p.id)}</footer></article>`,
+        )
+        .join("") ||
+      blank("No patients found. Add a patient or restore a backup.")
+    }${matches.length > limit ? btn("Show more", "more") : ""}</section>`;
+  }
+  if (patient()) return profile(patient());
+  const tools = {
+    Calendar: btn("Today", "day", todayStr()) + primary("+ Book visit", "book"),
+    Recalls: primary("+ Recall", "pickRecall"),
+  };
+  const head = `<header class="heading"><h1>${page}</h1><footer>${tools[page] || ""}</footer></header>`;
+  if (page === "Recycle bin")
+    return (
+      head +
+      "<section>" +
+      ([...records.values()]
+        .map((p) =>
+          p.deleted
+            ? `<article>${esc(p.patientId)}${btn("Restore", "recover", p.id)}</article>`
+            : p.items
+                .filter((i) => i.deleted)
+                .map((i) => row(p, i))
+                .join(""),
+        )
+        .join("") || blank("Recycle bin is empty.")) +
+      "</section>"
+    );
+  const today = [], high = [], recalls = [];
+  const day = page === "Calendar" ? date : todayStr();
+  const counts = new Map();
+  for (const p of records.values()) {
+    if (p.deleted) continue;
+    for (const i of p.items) {
+      if (i.deleted) continue;
+      if (page !== "Calendar" && openRecall(i)) recalls.push([p, i]);
+      if (page === "Recalls") continue;
+      if (page === "Today" && urgent(i)) high.push([p, i]);
+      if (i.type !== "Visit" || i.status === "Cancelled") continue;
+      if (page === "Calendar" && i.date.slice(0, 7) === day.slice(0, 7))
+        counts.set(i.date, (counts.get(i.date) || 0) + 1);
+      if (i.date === day) today.push([p, i]);
     }
-  });
-
-  let saved = null;
-  try { saved = sessionStorage.getItem(SESSION_KEY); } catch { /* ignore */ }
-  const record = saved && store.get(USERS_KEY, {})[saved];
-  if (record) startSession(record.username);
-  else render();
+  }
+  today.sort((a, b) => a[1].time.localeCompare(b[1].time));
+  if (page === "Calendar") return head + calendar(today, counts);
+  recalls.sort((a, b) => stamp(a[1]).localeCompare(stamp(b[1])));
+  const due = (f) =>
+    recalls.filter(([, i]) => {
+      const n = daysUntil(i.nextDue);
+      return (
+        f === "All open" ||
+        (n !== null &&
+          (f === "Overdue"
+            ? n < 0
+            : f === "Today"
+              ? n === 0
+              : n <= parseInt(f)))
+      );
+    });
+  if (page === "Recalls")
+    return (
+      head +
+      `<section><footer>${["Overdue", "Today", "7 days", "14 days", "30 days", "All open"].map((f) => btn(f, "filter", f, filter === f ? "primary" : "")).join("")}</footer><p>Day ranges include overdue recalls.</p>${rows(due(filter))}</section>`
+    );
+  return `<small class="eyebrow">${new Date().toLocaleDateString("en", { weekday: "long", day: "numeric", month: "long" })}</small><header class="heading"><h1>Today</h1><footer>${btn("+ Recall", "pickRecall")}${primary("+ Book visit", "book")}</footer></header>
+ <div class="stats">${[
+   [today.length, "Visits today", "Calendar"],
+   [due("Overdue").length, "Overdue recalls", "late"],
+   [high.length, "High priority", "priority"],
+ ]
+   .map(([n, s, a]) => btn("<b>" + n + "</b>" + s, a))
+   .join("")}</div>
+ <section><header><h2>Today's schedule</h2>${btn("Calendar →", "Calendar")}</header>${rows(today, "No visits booked for today.")}</section>
+ <section id="priority"><h2>High priority treatments</h2>${rows(high, "No high priority treatments.")}</section><section><header><h2>Recalls · next 14 days</h2>${btn("View all →", "allRecalls")}</header>${rows(due("14 days"))}</section>`;
 }
-
-init();
+function render() {
+  root.innerHTML = `<aside><h2><img src="tooth.svg" alt=""> Midnight</h2>
+  <nav aria-label="Main">${views
+    .slice(0, paths.length)
+    .map(
+      (v, n) =>
+        `<button data-act="${v}" ${v === page ? 'aria-current="page" class="active"' : ""}>${icon(n)}<span>${v}</span></button>`,
+    )
+    .join("")}</nav>
+  <nav class="utilities" aria-label="Tools">${btn("Recycle bin", "Recycle bin", "", page === "Recycle bin" ? "active" : "")}${btn("Backup", "Backup")}${btn("Restore", "Restore")}${btn("Switch theme", "Theme")}${btn("Lock", "Lock")}</nav></aside>
+ <main><header class="bar">${btn("☰", "menu").replace("<button ", '<button aria-label="Toggle navigation and tools" ')}<input type="search" id="search" placeholder="Search…" aria-label="Search" value="${esc(term)}">${btn("Undo", "undo")}${primary("+ Patient", "new")}</header><div id="body">${content()}</div></main>`;
+  $("#search").oninput = (e) => {
+    term = e.target.value.trim();
+    window.scrollTo(0, 0);
+    limit = 50;
+    $("#body").innerHTML = content();
+    bindNotes();
+  };
+  bindNotes();
+}
+function bindNotes() {
+  const n = $("#notes");
+  if (!n) return;
+  n.oninput = () => {
+    const p = patient(),
+      draft = n.value,
+      h = $("#hint");
+    h.textContent = "Saving draft…";
+    queue(async () => {
+      try {
+        await save({ ...records.get(p.id), draft }, false);
+        if (n.value === draft) h.textContent = "Draft saved locally";
+      } catch (e) {
+        h.textContent = "Draft failed to save";
+        throw e;
+      }
+    });
+  };
+}
+function report(p, plan) {
+  const list = p.items.filter(
+    (i) =>
+      !i.deleted &&
+      (!plan || (i.type === "Treatment" && i.status !== "Completed")),
+  );
+  $("#report")?.remove();
+  const el = document.createElement("div");
+  el.id = "report";
+  el.innerHTML = `<h1>${plan ? "Treatment plan" : "Patient summary"}</h1><h2>${esc(p.patientId)} · ${todayStr()}</h2>${plan ? "" : alertBox(p)}${list.map((i) => `<article>${esc([stamp(i), i.time, title(i), i.tooth, i.status, i.priority].filter(Boolean).join(" · "))}<p>${esc(plan ? "" : i.notes)}</p></article>`).join("") || "No entries"}${plan ? "" : "<h2>Saved notes</h2><p>" + esc(p.notes) + "</p>"}`;
+  document.body.append(el);
+  try {
+    window.print();
+  } finally {
+    el.remove();
+  }
+}
+async function action(a, id) {
+  const p = patient(),
+    x = records.get(id.slice(0, 36)),
+    i = x?.items.find((j) => j.id === id.slice(36));
+  if (a !== "menu") document.body.classList.remove("mobile");
+  if (views.includes(a)) {
+    window.scrollTo(0, 0);
+    previous = null;
+    page = a;
+    selected = null;
+    term = "";
+    limit = 50;
+    date = todayStr();
+    document.body.classList.remove("mobile");
+  } else if (types.includes(a)) return editItem(a, {}, p);
+  else
+    switch (a) {
+      case "new":
+        return editPatient();
+      case "details":
+        return editPatient(p);
+      case "jump":
+        $("#notes").focus();
+        return $("#notes").scrollIntoView({ block: "center" });
+      case "timeline":
+        timeline = id;
+        break;
+      case "direct":
+        return editItem("Visit", { date: todayStr() }, x);
+      case "allRecalls":
+        filter = "All open";
+        return action("Recalls", "");
+      case "back": {
+        const last = previous;
+        previous = null;
+        selected = null;
+        page = last?.page || "Patients";
+        term = last?.term || "";
+        date = last?.date || todayStr();
+        render();
+        window.scrollTo(0, last?.y || 0);
+        return;
+      }
+      case "open":
+        previous = { page, term, date, y: scrollY };
+        timeline = "All";
+        window.scrollTo(0, 0);
+        selected = id;
+        page = "Patients";
+        term = "";
+        date = todayStr();
+        break;
+      case "pickRecall":
+      case "book": {
+        const list = sortedPatients();
+        if (!list.length) {
+          notice("Add a patient first.");
+          return editPatient();
+        }
+        const title = a === "book" ? "Book a visit" : "Add a recall";
+        modal(
+          title,
+          field("Find patient ID", "find", "", "search", 'autocomplete="off"') +
+            select(
+              "Patient",
+              "who",
+              list.map((p) => esc(p.patientId)),
+            ),
+          "Next",
+          (d) => {
+            const match = list.find((p) => p.patientId === d.who);
+            check(match, "Select a patient.");
+            setTimeout(
+              () => editItem(a === "book" ? "Visit" : "Recall", {}, match),
+              0,
+            );
+          },
+        );
+        const f = dialog.querySelector("form").elements;
+        f.find.oninput = () => {
+          const found = list.filter((p) =>
+            p.patientId
+              .toLowerCase()
+              .includes(f.find.value.trim().toLowerCase()),
+          );
+          f.who.replaceChildren(
+            ...found.map((p) => new Option(p.patientId, p.patientId)),
+          );
+          $("#error").textContent = found.length ? "" : "No matching patient.";
+        };
+        return;
+      }
+      case "item":
+        return editItem(i.type, i, x);
+      case "archive":
+        if (!confirm("Move patient and all entries to the recycle bin?"))
+          return;
+        await save({ ...p, deleted: true });
+        selected = null;
+        break;
+      case "remove":
+      case "recover": {
+        const updated = i
+          ? {
+              ...x,
+              items: x.items.map((j) =>
+                j === i ? { ...j, deleted: a === "remove" } : j,
+              ),
+            }
+          : { ...x, deleted: false };
+        if (a === "recover")
+          check(
+            !updated.items.some(
+              (j) =>
+                !j.deleted &&
+                active().some((y) =>
+                  y.items.some((k) => !k.deleted && conflict(j, k)),
+                ),
+            ),
+            "Resolve overlapping visits before restoring.",
+          );
+        await save(updated);
+        break;
+      }
+      case "notes":
+      case "discard":
+        await save({
+          ...p,
+          notes: a === "notes" ? (p.draft ?? p.notes) : p.notes,
+          draft: null,
+        });
+        break;
+      case "day":
+        date = id;
+        break;
+      case "filter":
+        filter = id;
+        break;
+      case "late":
+        window.scrollTo(0, 0);
+        filter = "Overdue";
+        page = "Recalls";
+        break;
+      case "priority":
+        return $("#priority").scrollIntoView();
+      case "more":
+        limit += 50;
+        break;
+      case "summary":
+      case "plan":
+        return report(p, a === "plan");
+      case "undo":
+        check(undo, "No changes to undo.");
+        return revert();
+      case "Backup":
+        return modal(
+          "Encrypted backup",
+          field(
+            "New backup password",
+            "pass",
+            "",
+            "password",
+            'required minlength="12"',
+          ) +
+            field("Repeat password", "repeat", "", "password") +
+            "<small>Store this password safely. It cannot be recovered.</small>",
+          "Download",
+          (d) => {
+            check(d.pass === d.repeat, "Passwords differ.");
+            return backup(d.pass);
+          },
+        );
+      case "Restore":
+        return modal(
+          "Restore backup",
+          field("Backup JSON", "file", "", "file") +
+            field(
+              "Backup password · leave blank for v2",
+              "password",
+              "",
+              "password",
+              "",
+            ),
+          "Review",
+          (d) => restore(d.file, d.password),
+        );
+      case "Theme":
+        localStorage.setItem(
+          "midnightTheme",
+          document.body.classList.toggle("light") ? "light" : "dark",
+        );
+        return;
+      case "menu":
+        document.body.classList.toggle(
+          matchMedia("(max-width:760px)").matches ? "mobile" : "collapsed",
+        );
+        return;
+      case "Lock":
+        return lock();
+      default:
+        return;
+    }
+  render();
+}
+function editEntry(e) {
+  const entry = e.target.closest("[data-entry]");
+  if (!entry || !account || dialog.open || e.target.closest("button")) return;
+  if (e.type === "keydown") e.preventDefault();
+  const id = entry.dataset.entry;
+  queue(() => action("item", id));
+}
+root.addEventListener("dblclick", editEntry);
+root.addEventListener("click", (e) => {
+  if (e.pointerType === "touch") editEntry(e);
+});
+root.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.repeat) editEntry(e);
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const { act, id = "" } = b.dataset;
+  if (act === "cancel") {
+    dialog.close();
+    dialog.replaceChildren();
+    return;
+  }
+  if (account) queue(() => action(act, id));
+});
+document.addEventListener("keydown", (e) => {
+  if (!account || dialog.open || e.target.matches("input,textarea,select"))
+    return;
+  if (e.key === "/") {
+    e.preventDefault();
+    $("#search").focus();
+  }
+  if (e.altKey && e.key.toLowerCase() === "n") {
+    e.preventDefault();
+    queue(() => editPatient());
+  }
+});
+try {
+  document.body.classList.toggle(
+    "light",
+    localStorage.getItem("midnightTheme") === "light",
+  );
+} catch {}
+root.innerHTML = `<div class="login"><form><img src="tooth.svg" alt=""><small class="eyebrow">Dental Tracker v3.9</small><h1>Midnight</h1>${field("Username", "user", "", "text", 'required pattern="[A-Za-z0-9_.\\-]+" autocomplete="username"')}${field("Password", "password", "", "password", 'required autocomplete="current-password"')}<footer><button class="primary">Unlock</button><button value="create">Create account</button></footer><small>Local to this browser. New accounts require 12+ password characters. Moving from v2? Create an account, then choose Restore.</small></form></div>`;
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  f.inert = true;
+  try {
+    await login(f, e.submitter?.value === "create");
+  } catch (err) {
+    issue(err);
+  } finally {
+    f.inert = false;
+  }
+};
