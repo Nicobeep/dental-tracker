@@ -986,7 +986,7 @@ try {
     localStorage.getItem("midnightTheme") === "light",
   );
 } catch {}
-root.innerHTML = `<div class="login"><form><img src="tooth.svg" alt=""><small class="eyebrow">Dental Tracker v3.9</small><h1>Midnight</h1>${field("Username", "user", "", "text", 'required pattern="[A-Za-z0-9_.\\-]+" autocomplete="username"')}${field("Password", "password", "", "password", 'required autocomplete="current-password"')}<footer><button class="primary">Unlock</button><button value="create">Create account</button></footer><small>Local to this browser. New accounts require 12+ password characters. Moving from v2? Create an account, then choose Restore.</small></form></div>`;
+root.innerHTML = `<div class="login"><form><img src="tooth.svg" alt=""><small class="eyebrow">Dental Tracker v3.9</small><h1>Midnight</h1>${field("Username", "user", "", "text", 'required pattern="[A-Za-z0-9_.\\-]+" autocomplete="username"')}${field("Password", "password", "", "password", 'required autocomplete="current-password"')}<footer><button class="primary">Unlock</button><button value="create">Create account</button></footer><small>Local to this browser. New accounts require 12+ password characters. Moving from v2? Create an account, then choose Restore. By <a  href="https://nicobeep.github.io/nicolecheng/" rel="author noopener noreferrer" target="_blank">Nicole Cheng</a>.</small></form></div>`;
 $("form").onsubmit = async (e) => {
   e.preventDefault();
   const f = e.target;
